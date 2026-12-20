@@ -1,0 +1,200 @@
+import numpy as np
+import geant4_pybind as g4
+
+# вспомогательные функции
+def to_g4_vec(values):
+    vec = g4.G4doubleVector()
+    for v in values:
+        vec.append(float(v))
+    return vec
+
+def fibonacci_sphere(n_points, radius):
+    idx = np.arange(n_points)
+    golden_angle = np.pi * (3.0 - np.sqrt(5.0))
+    y = 1.0 - (idx / max(n_points - 1, 1)) * 2.0
+    r_xy = np.sqrt(np.clip(1.0 - y**2, 0.0, 1.0))
+    theta = golden_angle * idx
+    dirs = np.column_stack([np.cos(theta) * r_xy, y, np.sin(theta) * r_xy])
+    return dirs, dirs * radius
+
+def make_rotation_matrix(z_dir):
+    rot = g4.G4RotationMatrix()
+    z = np.asarray(z_dir, dtype=float)
+    z = z / np.linalg.norm(z)
+
+    theta = np.arccos(np.clip(z[2], -1.0, 1.0))
+    phi = np.arctan2(z[1], z[0])
+
+    if hasattr(rot, "rotateY") and hasattr(rot, "rotateZ"):
+        rot.rotateY(float(theta))
+        rot.rotateZ(float(phi))
+    return rot
+
+def get_or_build_materials(tag="t11"):
+    mat_table = g4.G4Material.GetMaterialTable()
+    scint_name = f"Pseudocumene_{tag}"
+    glass_name = f"PMTGlass_{tag}"
+
+    nist = g4.G4NistManager.Instance()
+    air = nist.FindOrBuildMaterial("G4_AIR")
+
+    existing_scint = g4.G4Material.GetMaterial(scint_name, False) if hasattr(g4.G4Material, "GetMaterial") else None
+    existing_glass = g4.G4Material.GetMaterial(glass_name, False) if hasattr(g4.G4Material, "GetMaterial") else None
+
+    e_grid = to_g4_vec([2.0 * g4.eV, 3.0 * g4.eV, 4.0 * g4.eV])
+
+    if existing_scint is not None:
+        pseudocumene = existing_scint
+    else:
+        el_c = nist.FindOrBuildElement("C")
+        el_h = nist.FindOrBuildElement("H")
+        pseudocumene = g4.G4Material(scint_name, 0.876 * g4.g / g4.cm3, 2)
+        pseudocumene.AddElement(el_c, 9)
+        pseudocumene.AddElement(el_h, 12)
+
+        mpt_scint = g4.G4MaterialPropertiesTable()
+        mpt_scint.AddProperty("RINDEX", e_grid, to_g4_vec([1.5, 1.5, 1.5]), True)
+        mpt_scint.AddProperty("ABSLENGTH", e_grid, to_g4_vec([8.0 * g4.m, 8.0 * g4.m, 8.0 * g4.m]), True)
+        pseudocumene.SetMaterialPropertiesTable(mpt_scint)
+
+    if existing_glass is not None:
+        glass = existing_glass
+    else:
+        el_si = nist.FindOrBuildElement("Si")
+        glass = g4.G4Material(glass_name, 2.5 * g4.g / g4.cm3, 1)
+        glass.AddElement(el_si, 1)
+
+        mpt_glass = g4.G4MaterialPropertiesTable()
+        mpt_glass.AddProperty("RINDEX", e_grid, to_g4_vec([1.5, 1.5, 1.5]), True)
+        glass.SetMaterialPropertiesTable(mpt_glass)
+
+    return air, pseudocumene, glass
+
+# параметры детектора
+R_WORLD = 3.0 * g4.m
+R_SCINT = 2.0 * g4.m
+N_PMT = 40
+PMT_RADIUS = 0.10 * g4.m
+PMT_HALF_Z = 0.025 * g4.m
+A_PE = 0.5  # среднее число фотоэлектронов на фотон 
+
+class DetectorConstructionTask11(g4.G4VUserDetectorConstruction):
+    def __init__(self, tag="t11"):
+        super().__init__()
+        self.tag = tag
+        self.pmt_names = set()
+
+    def Construct(self):
+        air, pseudocumene, glass = get_or_build_materials(self.tag)
+
+        solid_world = g4.G4Box("World", R_WORLD, R_WORLD, R_WORLD)
+        logic_world = g4.G4LogicalVolume(solid_world, air, "World")
+        phys_world = g4.G4PVPlacement(
+            None, g4.G4ThreeVector(0, 0, 0), logic_world, "World", None, False, 0
+        )
+
+        solid_scint = g4.G4Sphere("ScintSphere", 0.0, R_SCINT, 0.0, 2 * np.pi, 0.0, np.pi)
+        logic_scint = g4.G4LogicalVolume(solid_scint, pseudocumene, "ScintSphere")
+        g4.G4PVPlacement(
+            None, g4.G4ThreeVector(0, 0, 0), logic_scint, "ScintSphere", logic_world, False, 0
+        )
+
+        solid_pmt = g4.G4Tubs("PMT", 0.0, PMT_RADIUS, PMT_HALF_Z, 0.0, 2 * np.pi)
+        dirs, centers = fibonacci_sphere(N_PMT, (R_SCINT - PMT_HALF_Z) / g4.m)
+
+        for i, (d, c) in enumerate(zip(dirs, centers)):
+            pmt_name = f"PMT_{i}"
+            self.pmt_names.add(pmt_name)
+            logic_pmt = g4.G4LogicalVolume(solid_pmt, glass, f"PMT_log_{i}")
+            rot = make_rotation_matrix(d)
+            pos = g4.G4ThreeVector(float(c[0]) * g4.m, float(c[1]) * g4.m, float(c[2]) * g4.m)
+
+            try:
+                g4.G4PVPlacement(rot, pos, logic_pmt, pmt_name, logic_scint, False, i)
+            except TypeError:
+                g4.G4PVPlacement(None, pos, logic_pmt, pmt_name, logic_scint, False, i)
+
+        return phys_world
+
+class PrimaryGeneratorTask11(g4.G4VUserPrimaryGeneratorAction):
+    def __init__(self, energy_ev=3.0, pos_m=(0.0, 0.0, 0.0), seed=123):
+        super().__init__()
+        self.gun = g4.G4ParticleGun(1)
+        gamma = g4.G4ParticleTable.GetParticleTable().FindParticle("gamma")
+        self.gun.SetParticleDefinition(gamma)
+        self.gun.SetParticleEnergy(energy_ev * g4.eV)
+        self.pos = g4.G4ThreeVector(*(x * g4.m for x in pos_m))
+        self.rng = np.random.default_rng(seed)
+
+    def GeneratePrimaries(self, event):
+        u = self.rng.uniform(-1.0, 1.0)
+        phi = self.rng.uniform(0.0, 2.0 * np.pi)
+        r_xy = np.sqrt(max(0.0, 1.0 - u**2))
+        direction = g4.G4ThreeVector(r_xy * np.cos(phi), r_xy * np.sin(phi), u)
+        self.gun.SetParticlePosition(self.pos)
+        self.gun.SetParticleMomentumDirection(direction)
+        self.gun.GeneratePrimaryVertex(event)
+
+class SteppingActionTask11(g4.G4UserSteppingAction):
+    def __init__(self, pmt_names):
+        super().__init__()
+        self.pmt_names = pmt_names
+        self.hits = 0
+
+    def UserSteppingAction(self, step):
+        track = step.GetTrack()
+        if track.GetDefinition().GetParticleName() != "opticalphoton":
+            return
+        post_vol = step.GetPostStepPoint().GetPhysicalVolume()
+        if post_vol is not None and post_vol.GetName() in self.pmt_names:
+            self.hits += 1
+            track.SetTrackStatus(g4.G4TrackStatus.fStopAndKill)
+
+class ActionInitTask11(g4.G4VUserActionInitialization):
+    def __init__(self, energy_ev=3.0, pos_m=(0.0, 0.0, 0.0), pmt_names=None):
+        super().__init__()
+        self.energy_ev = energy_ev
+        self.pos_m = pos_m
+        self.pmt_names = pmt_names or set()
+        self.stepping_action = None
+
+    def Build(self):
+        self.SetUserAction(PrimaryGeneratorTask11(self.energy_ev, self.pos_m))
+        if hasattr(g4, "G4UserSteppingAction"):
+            self.stepping_action = SteppingActionTask11(self.pmt_names)
+            self.SetUserAction(self.stepping_action)
+
+def build_optical_physics():
+    phys = g4.FTFP_BERT()
+    if hasattr(g4, "G4OpticalPhysics") and hasattr(phys, "RegisterPhysics"):
+        opt = g4.G4OpticalPhysics()
+        phys.RegisterPhysics(opt)
+    return phys
+
+def run_task11(n_events=1000, energy_ev=3.0, pos_m=(0.0, 0.0, 0.0), tag="t11"):
+    if hasattr(g4, "G4RunManagerFactory"):
+        rm = g4.G4RunManagerFactory.CreateRunManager(g4.G4RunManagerType.Serial)
+    else:
+        rm = g4.G4RunManager()
+
+    det = DetectorConstructionTask11(tag=tag)
+    action_init = ActionInitTask11(energy_ev=energy_ev, pos_m=pos_m, pmt_names=det.pmt_names)
+
+    rm.SetUserInitialization(det)
+    rm.SetUserInitialization(build_optical_physics())
+    rm.SetUserInitialization(action_init)
+    rm.Initialize()
+    rm.BeamOn(n_events)
+
+    hits = action_init.stepping_action.hits if action_init.stepping_action is not None else 0
+    rng = np.random.default_rng(42)
+    photoelectrons = int(rng.poisson(A_PE * hits)) if hits > 0 else 0
+
+    return {
+        "n_events": n_events,
+        "pmt_hits": hits,
+        "photoelectrons": photoelectrons,
+    }
+
+result_11 = run_task11(n_events=1000, energy_ev=3.0, pos_m=(0.0, 0.0, 0.0), tag="t11")
+print("Задача 11 завершена:", result_11)
